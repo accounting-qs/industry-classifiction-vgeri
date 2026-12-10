@@ -31,13 +31,49 @@ server's environment (Render → Environment, or `.env.local` for local dev).
   served after sign-in.
 - A correct password sets a cookie that lasts 90 days and renews itself while
   the browser keeps using the app.
-- Every `/api` route answers `401` without that cookie, except
+- Every `/api` route answers `401` without that cookie, except `/api/v1`
+  (agent API, own key, see below) and
   `GET /api/health`, which stays public for health checks.
 - 10 wrong passwords from one IP lock that IP out for 15 minutes.
 - To sign everyone out (for example, after someone leaves), change
   `APP_PASSWORD` and redeploy.
 
 Code: [services/requireAuth.ts](services/requireAuth.ts).
+
+## Agent API and MCP (read-only, API key)
+
+Outside agents (bots) read the numbers and contacts through `/api/v1`,
+with their own API key instead of the team password.
+
+- **Key:** Connectors tab → Agent API → *Make key*. It is shown once; the
+  server stores only its SHA-256 (`app_settings`). *Make new key* replaces
+  it at once, *Remove* turns the API off. An `AGENT_API_KEY` env var also
+  works.
+- **Auth:** `Authorization: Bearer <key>` (or `X-API-Key: <key>`). 20 wrong
+  keys from one IP lock that IP out for 15 minutes.
+- **MCP:** `POST /api/v1/mcp` (Streamable HTTP, stateless, JSON responses).
+  Tools: `get_metrics`, `list_lists`, `list_bucketing_runs`,
+  `get_bucketing_run`, `list_bucket_contacts`, `search_contacts`,
+  `get_contact`.
+- **REST:** `GET /api/v1` lists the endpoints: `/metrics`, `/lists`,
+  `/bucketing/runs`, `/bucketing/runs/:id`, `/bucketing/runs/:id/contacts`,
+  `/contacts`, `/contacts/:contact_id`. Paged ones return `next_cursor`.
+
+What the numbers mean (also returned in `/metrics` → `definitions`):
+
+| Field | Meaning |
+| --- | --- |
+| `enrichment.enriched` / `failed` | Enrichment finished with a result / ran and failed. |
+| `enrichment.waiting_for_enrichment` | Imported, not enriched yet (never queued, queued or processing). |
+| `bucketing.enriched_not_bucketed` | Processed contacts in lists not used in any bucketing run (or marked bucketed). Same as the dashboard's "awaiting bucketing". |
+| `bucketing.quality.good` / `general` | From each list's latest completed run: contacts in a named bucket / in General. |
+| `bucketing.quality.purged_runs` | Old runs whose per-contact rows the retention cron deleted; their good/General split is gone. |
+
+Per-list numbers come from `list_enrichment_stats_cache`, the same source
+as the Import page, so they can be a few minutes old (`stats_refreshed_at`).
+Code: [services/agentApi.ts](services/agentApi.ts),
+[services/agentRoutes.ts](services/agentRoutes.ts),
+[services/agentApiAuth.ts](services/agentApiAuth.ts).
 
 ## Database access (server only)
 

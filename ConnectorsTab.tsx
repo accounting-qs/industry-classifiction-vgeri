@@ -8,7 +8,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { Loader2, AlertCircle, CheckCircle2, X, KeyRound, Trash2, Save, ExternalLink } from 'lucide-react';
+import { Loader2, AlertCircle, CheckCircle2, X, KeyRound, Trash2, Save, ExternalLink, Copy, RefreshCw, Bot } from 'lucide-react';
 
 interface AnthropicStatus {
   configured: boolean;
@@ -103,6 +103,8 @@ export function ConnectorsTab() {
             <button onClick={() => setSuccess(null)} className="text-[#3ecf8e] hover:text-white"><X className="w-3 h-3" /></button>
           </div>
         )}
+
+        <AgentApiKeyCard />
 
         <div className="border border-[#2e2e2e] rounded-xl bg-[#0e0e0e] overflow-hidden">
           <div className="px-5 py-4 border-b border-[#2e2e2e]">
@@ -226,6 +228,167 @@ export function ConnectorsTab() {
             Configured via <code className="bg-[#1c1c1c] px-1 rounded text-[10px]">SUPABASE_URL</code> and <code className="bg-[#1c1c1c] px-1 rounded text-[10px]">SUPABASE_SERVICE_ROLE_KEY</code>.
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+interface AgentKeyStatus {
+  configured: boolean;
+  source: 'app_settings' | 'env' | 'none';
+  hint: string | null;
+}
+
+// API key for outside agents (bots) to read the /api/v1 numbers and the
+// MCP endpoint. The server keeps only a hash, so the key is shown once.
+function AgentApiKeyCard() {
+  const [status, setStatus] = useState<AgentKeyStatus | null>(null);
+  const [newKey, setNewKey] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  const refresh = async () => {
+    try {
+      const res = await fetch('/api/settings/agent-api-key');
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
+      setStatus(data);
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+  useEffect(() => { refresh(); }, []);
+
+  const create = async () => {
+    if (status?.source === 'app_settings' && !confirm('Make a new key? The current key stops working right away.')) return;
+    setError(null); setBusy(true);
+    try {
+      const res = await fetch('/api/settings/agent-api-key', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
+      setNewKey(data.key);
+      await refresh();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async () => {
+    if (!confirm('Remove the agent API key? Bots using it lose access right away.')) return;
+    setError(null); setBusy(true);
+    try {
+      const res = await fetch('/api/settings/agent-api-key', { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `Failed (${res.status})`);
+      }
+      setNewKey(null);
+      await refresh();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copy = async (label: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(label);
+      setTimeout(() => setCopied(c => (c === label ? null : c)), 1500);
+    } catch { /* clipboard blocked: the text is still selectable */ }
+  };
+
+  const CopyRow = ({ label, value }: { label: string; value: string }) => (
+    <div className="flex items-center justify-between gap-2 bg-[#1c1c1c] border border-[#2e2e2e] rounded px-3 py-2">
+      <div className="min-w-0">
+        <div className="text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-0.5">{label}</div>
+        <div className="font-mono text-xs text-gray-200 break-all select-all">{value}</div>
+      </div>
+      <button
+        onClick={() => copy(label, value)}
+        className="shrink-0 px-2 py-1 rounded text-[11px] font-bold bg-[#0e0e0e] border border-[#2e2e2e] text-gray-300 hover:text-[#3ecf8e] flex items-center gap-1"
+      >
+        {copied === label ? <CheckCircle2 className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+        {copied === label ? 'Copied' : 'Copy'}
+      </button>
+    </div>
+  );
+
+  return (
+    <div className="mb-6 border border-[#2e2e2e] rounded-xl bg-[#0e0e0e] overflow-hidden">
+      <div className="px-5 py-4 border-b border-[#2e2e2e]">
+        <h3 className="text-sm font-bold text-white flex items-center gap-2">
+          <Bot className="w-4 h-4 text-[#3ecf8e]" /> Agent API
+          {status?.configured && (
+            <span className="text-[10px] font-bold text-[#3ecf8e] bg-[#3ecf8e]/10 border border-[#3ecf8e]/30 px-2 py-0.5 rounded">ON</span>
+          )}
+        </h3>
+        <p className="text-[11px] text-gray-500 mt-0.5">
+          Lets a bot read the numbers (enriched, waiting, bucketed, good vs General) and contacts. Read-only. The bot needs only this key, never the team password.
+        </p>
+      </div>
+
+      <div className="px-5 py-4 space-y-3">
+        {error && (
+          <div className="px-3 py-2 bg-red-500/10 border border-red-500/30 rounded text-red-400 text-xs flex items-start gap-2">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span className="flex-1">{error}</span>
+          </div>
+        )}
+
+        <CopyRow label="MCP server URL" value={`${origin}/api/v1/mcp`} />
+        <CopyRow label="REST base URL" value={`${origin}/api/v1`} />
+
+        {newKey && (
+          <div className="space-y-2">
+            <CopyRow label="New API key (shown once)" value={newKey} />
+            <p className="text-[11px] text-yellow-400/90">
+              Copy it now and give it to the bot. It can't be shown again; make a new one if it gets lost.
+            </p>
+          </div>
+        )}
+
+        {status === null ? (
+          <div className="text-xs text-gray-500 flex items-center gap-2">
+            <Loader2 className="w-3 h-3 animate-spin" /> Checking status…
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[11px] text-gray-400">
+              {status.configured
+                ? <>Current key: <span className="font-mono text-gray-200">{status.hint}</span>{status.source === 'env' && ' (from the AGENT_API_KEY env var)'}</>
+                : 'No key yet. The agent API is off until you make one.'}
+            </div>
+            <div className="flex gap-2 shrink-0">
+              <button
+                onClick={create}
+                disabled={busy}
+                className="px-3 py-2 rounded text-xs font-bold bg-[#3ecf8e] text-black hover:bg-[#2fb37a] disabled:opacity-50 flex items-center gap-1"
+              >
+                {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : status.source === 'app_settings' ? <RefreshCw className="w-3 h-3" /> : <KeyRound className="w-3 h-3" />}
+                {status.source === 'app_settings' ? 'Make new key' : 'Make key'}
+              </button>
+              {status.source === 'app_settings' && (
+                <button
+                  onClick={revoke}
+                  disabled={busy}
+                  className="px-3 py-2 rounded text-xs font-bold bg-[#1c1c1c] border border-[#2e2e2e] text-gray-400 hover:text-red-400 hover:border-red-500/40 disabled:opacity-50 flex items-center gap-1"
+                >
+                  <Trash2 className="w-3 h-3" /> Remove
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <p className="text-[10px] text-gray-600">
+          The bot sends the key as <code className="bg-[#1c1c1c] px-1 rounded">Authorization: Bearer &lt;key&gt;</code>. GET <code className="bg-[#1c1c1c] px-1 rounded">/api/v1</code> lists the endpoints.
+        </p>
       </div>
     </div>
   );

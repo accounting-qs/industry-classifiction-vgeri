@@ -34,6 +34,9 @@ import {
 } from './services/bucketLibraryService';
 import { getSetting, setSetting, maskSecret } from './services/appSettings';
 import { createPasswordGate, LOGIN_PATH, INTERNAL_API_HEADER, INTERNAL_API_TOKEN } from './services/requireAuth';
+import { createAgentKeyStore } from './services/agentApiAuth';
+import { createAgentApi } from './services/agentApi';
+import { createAgentRouter } from './services/agentRoutes';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -174,8 +177,19 @@ app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
 });
 
+// Read-only API + MCP endpoint for outside agents, behind its own API key
+// (made in the Connectors tab), not the team password. Mounted before the
+// password gate so a bot never needs the password. See services/agentApi.ts.
+const agentKeys = createAgentKeyStore(supabase);
+const agentApi = createAgentApi({
+    supabase,
+    readLiveJobStats: () => readLiveJobStats(),
+    kickStatsRefresh: (lists, reason) => kickStatsRefresh(lists, reason),
+});
+app.use('/api/v1', createAgentRouter(agentApi, agentKeys.requireAgentKey));
+
 // One shared team password (APP_PASSWORD), see services/requireAuth.ts.
-// Only the sign-in page and /api/health are reachable without it; the
+// Only the sign-in page, /api/health and /api/v1 (own key) are reachable without it; the
 // gate runs before express.static so the built JS is protected too, and
 // before express.json so an unauthenticated body is never parsed.
 const passwordGate = createPasswordGate(process.env.APP_PASSWORD);
@@ -6215,6 +6229,35 @@ app.delete('/api/settings/anthropic-key', async (_req, res) => {
     }
 });
 
+// Agent API key (for /api/v1 and its MCP endpoint). Behind the team
+// password. Only a hash is stored, so the key is shown once: in the
+// response to POST, which also replaces any older key.
+app.get('/api/settings/agent-api-key', async (_req, res) => {
+    try {
+        res.json(await agentKeys.status());
+    } catch (err: any) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/api/settings/agent-api-key', async (_req, res) => {
+    try {
+        const { key, hint } = await agentKeys.rotate();
+        res.set('Cache-Control', 'no-store').json({ key, hint, configured: true, source: 'app_settings' });
+    } catch (err: any) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+app.delete('/api/settings/agent-api-key', async (_req, res) => {
+    try {
+        await agentKeys.revoke();
+        res.json(await agentKeys.status());
+    } catch (err: any) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
 // All other GET requests serve React App
 app.get('*', (req, res) => {
     res.sendFile(path.join(__dirname, 'dist', 'index.html'));
@@ -6222,6 +6265,14 @@ app.get('*', (req, res) => {
 
 app.listen(PORT, async () => {
     console.log(`🟢 Job Processor Server running on port ${PORT}`);
+
+    // Keep the agent API's per-run good/General counts warm (a cold
+    // /api/v1/metrics takes ~20 s; warm it answers in well under 1 s).
+    // The counts are cached for an hour, so refresh a little sooner.
+    const warmAgentMetrics = () => agentApi.getMetrics().catch((err: any) =>
+        console.warn(`[agent-api] metrics warm-up failed: ${err?.message || err}`));
+    setTimeout(warmAgentMetrics, 60_000);
+    setInterval(warmAgentMetrics, 50 * 60_000);
     await restorePipelineState();
     await loadExportJobs();
     await pruneExpiredExports();
