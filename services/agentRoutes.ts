@@ -112,6 +112,64 @@ const TOOLS: { name: string; title: string; description: string; inputSchema: an
     },
 ];
 
+const REST_ENDPOINTS: [string, string][] = [
+    ['/metrics', 'Headline pipeline numbers with definitions.'],
+    ['/lists?bucketed=true|false', 'Per-list numbers.'],
+    ['/bucketing/runs', 'All bucketing runs.'],
+    ['/bucketing/runs/:run_id', 'One run: contacts per bucket, good vs General.'],
+    ['/bucketing/runs/:run_id/contacts?bucket=&limit=&cursor=', 'Contacts in a run / bucket (paged).'],
+    ['/contacts?list=&status=&email=&search=&limit=&cursor=&include_buckets=', 'Contacts with enrichment and latest bucket (paged; repeat list= for several lists).'],
+    ['/contacts/:contact_id', 'One contact with enrichment and all bucket assignments.'],
+];
+
+/**
+ * Setup instructions to paste into another AI agent, in Markdown. The
+ * Connectors tab fills in {{BASE_URL}} (this site's /api/v1) and {{API_KEY}}
+ * (the key, or a placeholder when it isn't known any more). Built from the
+ * same tool and endpoint lists the server uses, so it can't drift.
+ */
+export function agentSetupGuideTemplate(): string {
+    return [
+        '# QS Enrichment App: read-only API access',
+        '',
+        MCP_INSTRUCTIONS,
+        '',
+        '## Credentials',
+        '',
+        '- API key: `{{API_KEY}}`',
+        '- Send it on every request as the header `Authorization: Bearer {{API_KEY}}` (or `X-API-Key: {{API_KEY}}`).',
+        '- Treat the key as a secret. It is read-only: nothing can be changed through this API.',
+        '',
+        '## Option 1: MCP server (use this if you support remote MCP)',
+        '',
+        '- Server URL: `{{BASE_URL}}/mcp`',
+        '- Transport: Streamable HTTP (stateless, JSON responses, POST only, no sessions)',
+        '- Auth header: `Authorization: Bearer {{API_KEY}}`',
+        '- Tools:',
+        ...TOOLS.map(t => `  - \`${t.name}\`: ${t.description}`),
+        '',
+        '## Option 2: REST API (plain HTTPS GET, JSON)',
+        '',
+        '- Base URL: `{{BASE_URL}}`',
+        ...REST_ENDPOINTS.map(([path, what]) => `- \`GET ${path}\`: ${what}`),
+        '- `GET /` (the base URL itself) lists these endpoints.',
+        '- Paged endpoints return `next_cursor`; pass it back as `cursor` until it is null.',
+        '',
+        'Quick test:',
+        '',
+        '```',
+        'curl -H "Authorization: Bearer {{API_KEY}}" {{BASE_URL}}/metrics',
+        '```',
+        '',
+        '## Good to know',
+        '',
+        '- "Good" means a contact is in a named bucket (not General) in its list\'s latest completed bucketing run.',
+        '- The first metrics call after a deploy can take about 20 seconds; later calls are fast.',
+        '- Always pass a list when searching contacts. A search over every contact can take 30 seconds or time out.',
+        '- 20 wrong keys from one IP within 15 minutes locks that IP out for 15 minutes (HTTP 429).',
+    ].join('\n');
+}
+
 function sendError(res: Response, err: any) {
     if (err instanceof AgentApiError) return res.status(err.status).json({ error: err.message });
     console.error('[agent-api]', err?.message || err);
@@ -192,7 +250,10 @@ export function createAgentRouter(api: AgentApi, requireAgentKey: RequestHandler
 
     router.use((req, res, next) => {
         const t0 = Date.now();
-        res.on('finish', () => console.log(`[agent-api] ${req.method} ${req.originalUrl.split('?')[0]} ${res.statusCode} ${Date.now() - t0}ms`));
+        res.on('finish', () => {
+            const who = res.locals.agentKeyName ? ` [${res.locals.agentKeyName}]` : '';
+            console.log(`[agent-api]${who} ${req.method} ${req.originalUrl.split('?')[0]} ${res.statusCode} ${Date.now() - t0}ms`);
+        });
         next();
     });
     router.use(requireAgentKey);
@@ -203,15 +264,7 @@ export function createAgentRouter(api: AgentApi, requireAgentKey: RequestHandler
             name: SERVER_INFO.title,
             description: 'Read-only API for the QS Enrichment App. Send the key as "Authorization: Bearer <key>".',
             mcp: { url: '/api/v1/mcp', transport: 'streamable-http' },
-            endpoints: {
-                'GET /api/v1/metrics': 'Headline pipeline numbers with definitions.',
-                'GET /api/v1/lists?bucketed=true|false': 'Per-list numbers.',
-                'GET /api/v1/bucketing/runs': 'All bucketing runs.',
-                'GET /api/v1/bucketing/runs/:run_id': 'One run: contacts per bucket, good vs General.',
-                'GET /api/v1/bucketing/runs/:run_id/contacts?bucket=&limit=&cursor=': 'Contacts in a run / bucket (paged).',
-                'GET /api/v1/contacts?list=&status=&email=&search=&limit=&cursor=&include_buckets=': 'Contacts with enrichment and latest bucket (paged; repeat list= for several lists).',
-                'GET /api/v1/contacts/:contact_id': 'One contact with enrichment and all bucket assignments.',
-            },
+            endpoints: Object.fromEntries(REST_ENDPOINTS.map(([path, what]) => [`GET /api/v1${path}`, what])),
             paging: 'Paged endpoints return next_cursor; pass it back as cursor until it is null.',
         });
     });

@@ -34,9 +34,9 @@ import {
 } from './services/bucketLibraryService';
 import { getSetting, setSetting, maskSecret } from './services/appSettings';
 import { createPasswordGate, LOGIN_PATH, INTERNAL_API_HEADER, INTERNAL_API_TOKEN } from './services/requireAuth';
-import { createAgentKeyStore } from './services/agentApiAuth';
+import { createAgentKeyStore, AgentKeyError } from './services/agentApiAuth';
 import { createAgentApi } from './services/agentApi';
-import { createAgentRouter } from './services/agentRoutes';
+import { createAgentRouter, agentSetupGuideTemplate } from './services/agentRoutes';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -6229,32 +6229,44 @@ app.delete('/api/settings/anthropic-key', async (_req, res) => {
     }
 });
 
-// Agent API key (for /api/v1 and its MCP endpoint). Behind the team
-// password. Only a hash is stored, so the key is shown once: in the
-// response to POST, which also replaces any older key.
-app.get('/api/settings/agent-api-key', async (_req, res) => {
+// Agent API keys (for /api/v1 and its MCP endpoint), one per bot or app.
+// Behind the team password. Only hashes are stored, so a key is shown
+// once: in the response to POST.
+const sendAgentKeyError = (res: express.Response, err: any) =>
+    res.status(err instanceof AgentKeyError ? err.status : 500).json({ error: err.message });
+
+app.get('/api/settings/agent-api-keys', async (_req, res) => {
     try {
-        res.json(await agentKeys.status());
+        res.json({ keys: await agentKeys.list(), setup_guide_template: agentSetupGuideTemplate() });
     } catch (err: any) {
-        res.status(500).json({ error: err.message });
+        sendAgentKeyError(res, err);
     }
 });
 
-app.post('/api/settings/agent-api-key', async (_req, res) => {
+app.post('/api/settings/agent-api-keys', async (req, res) => {
     try {
-        const { key, hint } = await agentKeys.rotate();
-        res.set('Cache-Control', 'no-store').json({ key, hint, configured: true, source: 'app_settings' });
+        const { key, info } = await agentKeys.create(req.body?.name);
+        res.set('Cache-Control', 'no-store').json({ key, info });
     } catch (err: any) {
-        res.status(500).json({ error: err.message });
+        sendAgentKeyError(res, err);
     }
 });
 
-app.delete('/api/settings/agent-api-key', async (_req, res) => {
+app.patch('/api/settings/agent-api-keys/:id', async (req, res) => {
     try {
-        await agentKeys.revoke();
-        res.json(await agentKeys.status());
+        await agentKeys.rename(req.params.id, req.body?.name);
+        res.json({ keys: await agentKeys.list() });
     } catch (err: any) {
-        res.status(500).json({ error: err.message });
+        sendAgentKeyError(res, err);
+    }
+});
+
+app.delete('/api/settings/agent-api-keys/:id', async (req, res) => {
+    try {
+        await agentKeys.remove(req.params.id);
+        res.json({ keys: await agentKeys.list() });
+    } catch (err: any) {
+        sendAgentKeyError(res, err);
     }
 });
 

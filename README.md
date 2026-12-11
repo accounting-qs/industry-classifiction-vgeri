@@ -45,10 +45,14 @@ Code: [services/requireAuth.ts](services/requireAuth.ts).
 Outside agents (bots) read the numbers and contacts through `/api/v1`,
 with their own API key instead of the team password.
 
-- **Key:** Connectors tab → Agent API → *Make key*. It is shown once; the
-  server stores only its SHA-256 (`app_settings`). *Make new key* replaces
-  it at once, *Remove* turns the API off. An `AGENT_API_KEY` env var also
-  works.
+- **Keys:** one per bot or app, each with a name. Connectors tab → Agent
+  API → type a name → *Make key*. A key is shown once, with *Copy key* and
+  *Copy setup guide* (Markdown for another AI agent: key, URLs, tools,
+  endpoints). The server stores only SHA-256 hashes, as a JSON list in
+  `app_settings` `AGENT_API_KEYS`. *Remove* cuts off one key; the others
+  keep working. The first single key (`AGENT_API_KEY_SHA256`) is moved into
+  the list as "Grok bot" on first read. An `AGENT_API_KEY` env var also
+  works. The server log names the key on each `/api/v1` request.
 - **Auth:** `Authorization: Bearer <key>` (or `X-API-Key: <key>`). 20 wrong
   keys from one IP lock that IP out for 15 minutes.
 - **MCP:** `POST /api/v1/mcp` (Streamable HTTP, stateless, JSON responses).

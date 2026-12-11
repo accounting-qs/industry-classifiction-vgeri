@@ -8,7 +8,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { Loader2, AlertCircle, CheckCircle2, X, KeyRound, Trash2, Save, ExternalLink, Copy, RefreshCw, Bot } from 'lucide-react';
+import { Loader2, AlertCircle, CheckCircle2, X, KeyRound, Trash2, Save, ExternalLink, Copy, Bot, Pencil, Plus } from 'lucide-react';
 
 interface AnthropicStatus {
   configured: boolean;
@@ -233,66 +233,86 @@ export function ConnectorsTab() {
   );
 }
 
-interface AgentKeyStatus {
-  configured: boolean;
-  source: 'app_settings' | 'env' | 'none';
-  hint: string | null;
+interface AgentKeyInfo {
+  id: string;
+  name: string;
+  hint: string;
+  created_at: string | null;
+  source: 'app_settings' | 'env';
 }
 
-// API key for outside agents (bots) to read the /api/v1 numbers and the
-// MCP endpoint. The server keeps only a hash, so the key is shown once.
+const KEY_PLACEHOLDER = '<paste the API key here>';
+
+const fillGuide = (template: string, baseUrl: string, key: string) =>
+  template.split('{{BASE_URL}}').join(baseUrl).split('{{API_KEY}}').join(key);
+
+const formatMade = (iso: string | null) =>
+  iso ? `made ${new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}` : 'made before keys had names';
+
+// API keys for outside agents (bots, other apps) to read the /api/v1
+// numbers and the MCP endpoint. One key per bot, so each can be removed on
+// its own. The server keeps only hashes, so a key is shown once.
 function AgentApiKeyCard() {
-  const [status, setStatus] = useState<AgentKeyStatus | null>(null);
-  const [newKey, setNewKey] = useState<string | null>(null);
+  const [keys, setKeys] = useState<AgentKeyInfo[] | null>(null);
+  const [guideTemplate, setGuideTemplate] = useState('');
+  const [newKey, setNewKey] = useState<{ key: string; name: string } | null>(null);
+  const [nameInput, setNameInput] = useState('');
+  const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const baseUrl = `${origin}/api/v1`;
+
+  const call = async (url: string, init?: RequestInit) => {
+    const res = await fetch(url, init);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
+    return data;
+  };
 
   const refresh = async () => {
     try {
-      const res = await fetch('/api/settings/agent-api-key');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
-      setStatus(data);
+      const data = await call('/api/settings/agent-api-keys');
+      setKeys(data.keys);
+      setGuideTemplate(data.setup_guide_template || '');
     } catch (e: any) {
       setError(e.message);
     }
   };
   useEffect(() => { refresh(); }, []);
 
-  const create = async () => {
-    if (status?.source === 'app_settings' && !confirm('Make a new key? The current key stops working right away.')) return;
+  const run = async (fn: () => Promise<void>) => {
     setError(null); setBusy(true);
-    try {
-      const res = await fetch('/api/settings/agent-api-key', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `Failed (${res.status})`);
-      setNewKey(data.key);
-      await refresh();
-    } catch (e: any) {
-      setError(e.message);
-    } finally {
-      setBusy(false);
-    }
+    try { await fn(); } catch (e: any) { setError(e.message); } finally { setBusy(false); }
   };
 
-  const revoke = async () => {
-    if (!confirm('Remove the agent API key? Bots using it lose access right away.')) return;
-    setError(null); setBusy(true);
-    try {
-      const res = await fetch('/api/settings/agent-api-key', { method: 'DELETE' });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || `Failed (${res.status})`);
-      }
-      setNewKey(null);
-      await refresh();
-    } catch (e: any) {
-      setError(e.message);
-    } finally {
-      setBusy(false);
-    }
+  const create = () => run(async () => {
+    const name = nameInput.trim();
+    if (!name) throw new Error('Give the key a name first, e.g. the bot or app it is for.');
+    const data = await call('/api/settings/agent-api-keys', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+    });
+    setNewKey({ key: data.key, name: data.info.name });
+    setNameInput('');
+    await refresh();
+  });
+
+  const saveName = () => run(async () => {
+    if (!editing) return;
+    const data = await call(`/api/settings/agent-api-keys/${encodeURIComponent(editing.id)}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: editing.name }),
+    });
+    setKeys(data.keys);
+    setEditing(null);
+  });
+
+  const remove = (k: AgentKeyInfo) => {
+    if (!confirm(`Remove the key "${k.name}"? Whatever uses it loses access right away. Other keys keep working.`)) return;
+    run(async () => {
+      const data = await call(`/api/settings/agent-api-keys/${encodeURIComponent(k.id)}`, { method: 'DELETE' });
+      setKeys(data.keys);
+    });
   };
 
   const copy = async (label: string, text: string) => {
@@ -303,33 +323,43 @@ function AgentApiKeyCard() {
     } catch { /* clipboard blocked: the text is still selectable */ }
   };
 
-  const CopyRow = ({ label, value }: { label: string; value: string }) => (
+  const CopyButton = ({ label, text, children, primary }: { label: string; text: string; children: React.ReactNode; primary?: boolean }) => (
+    <button
+      onClick={() => copy(label, text)}
+      className={primary
+        ? 'shrink-0 px-3 py-2 rounded text-xs font-bold bg-[#3ecf8e] text-black hover:bg-[#2fb37a] flex items-center gap-1'
+        : 'shrink-0 px-2 py-1 rounded text-[11px] font-bold bg-[#0e0e0e] border border-[#2e2e2e] text-gray-300 hover:text-[#3ecf8e] flex items-center gap-1'}
+    >
+      {copied === label ? <CheckCircle2 className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+      {copied === label ? 'Copied' : children}
+    </button>
+  );
+
+  const CopyRow = ({ label, value, note }: { label: string; value: string; note?: string }) => (
     <div className="flex items-center justify-between gap-2 bg-[#1c1c1c] border border-[#2e2e2e] rounded px-3 py-2">
       <div className="min-w-0">
-        <div className="text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-0.5">{label}</div>
+        <div className="text-[10px] font-bold text-gray-500 uppercase tracking-widest mb-0.5">
+          {label}{note && <span className="normal-case tracking-normal font-normal text-gray-600"> · {note}</span>}
+        </div>
         <div className="font-mono text-xs text-gray-200 break-all select-all">{value}</div>
       </div>
-      <button
-        onClick={() => copy(label, value)}
-        className="shrink-0 px-2 py-1 rounded text-[11px] font-bold bg-[#0e0e0e] border border-[#2e2e2e] text-gray-300 hover:text-[#3ecf8e] flex items-center gap-1"
-      >
-        {copied === label ? <CheckCircle2 className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-        {copied === label ? 'Copied' : 'Copy'}
-      </button>
+      <CopyButton label={label} text={value}>Copy</CopyButton>
     </div>
   );
+
+  const hasKeys = !!keys && keys.length > 0;
 
   return (
     <div className="mb-6 border border-[#2e2e2e] rounded-xl bg-[#0e0e0e] overflow-hidden">
       <div className="px-5 py-4 border-b border-[#2e2e2e]">
         <h3 className="text-sm font-bold text-white flex items-center gap-2">
           <Bot className="w-4 h-4 text-[#3ecf8e]" /> Agent API
-          {status?.configured && (
+          {hasKeys && (
             <span className="text-[10px] font-bold text-[#3ecf8e] bg-[#3ecf8e]/10 border border-[#3ecf8e]/30 px-2 py-0.5 rounded">ON</span>
           )}
         </h3>
         <p className="text-[11px] text-gray-500 mt-0.5">
-          Lets a bot read the numbers (enriched, waiting, bucketed, good vs General) and contacts. Read-only. The bot needs only this key, never the team password.
+          Lets a bot read the numbers (enriched, waiting, bucketed, good vs General) and contacts. Read-only. Each bot or app gets its own key, never the team password.
         </p>
       </div>
 
@@ -338,56 +368,125 @@ function AgentApiKeyCard() {
           <div className="px-3 py-2 bg-red-500/10 border border-red-500/30 rounded text-red-400 text-xs flex items-start gap-2">
             <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             <span className="flex-1">{error}</span>
+            <button onClick={() => setError(null)} className="text-red-400/70 hover:text-red-300"><X className="w-3 h-3" /></button>
           </div>
         )}
 
-        <CopyRow label="MCP server URL" value={`${origin}/api/v1/mcp`} />
-        <CopyRow label="REST base URL" value={`${origin}/api/v1`} />
+        <CopyRow label="MCP server URL" note="for AI apps that connect to MCP servers" value={`${baseUrl}/mcp`} />
+        <CopyRow label="REST base URL" note="for scripts and plain HTTP calls" value={baseUrl} />
 
         {newKey && (
-          <div className="space-y-2">
-            <CopyRow label="New API key (shown once)" value={newKey} />
+          <div className="border border-[#3ecf8e]/40 bg-[#3ecf8e]/5 rounded-lg p-3 space-y-2">
+            <div className="text-xs font-bold text-white">New key for “{newKey.name}”</div>
+            <div className="font-mono text-xs text-gray-200 break-all select-all bg-[#1c1c1c] border border-[#2e2e2e] rounded px-3 py-2">{newKey.key}</div>
+            <div className="flex flex-wrap gap-2">
+              <CopyButton label="new-key" text={newKey.key} primary>Copy key</CopyButton>
+              <CopyButton label="new-guide" text={fillGuide(guideTemplate, baseUrl, newKey.key)} primary>Copy setup guide (with key)</CopyButton>
+              <button
+                onClick={() => setNewKey(null)}
+                className="px-3 py-2 rounded text-xs font-bold bg-[#1c1c1c] border border-[#2e2e2e] text-gray-400 hover:text-white"
+              >
+                Done
+              </button>
+            </div>
             <p className="text-[11px] text-yellow-400/90">
-              Copy it now and give it to the bot. It can't be shown again; make a new one if it gets lost.
+              Shown once: copy it now. The setup guide has the key, both URLs and how to use them; paste it into the other AI agent. If the key gets lost, make a new one and remove this one.
             </p>
           </div>
         )}
 
-        {status === null ? (
+        {keys === null ? (
           <div className="text-xs text-gray-500 flex items-center gap-2">
-            <Loader2 className="w-3 h-3 animate-spin" /> Checking status…
+            <Loader2 className="w-3 h-3 animate-spin" /> Loading keys…
           </div>
         ) : (
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-[11px] text-gray-400">
-              {status.configured
-                ? <>Current key: <span className="font-mono text-gray-200">{status.hint}</span>{status.source === 'env' && ' (from the AGENT_API_KEY env var)'}</>
-                : 'No key yet. The agent API is off until you make one.'}
-            </div>
-            <div className="flex gap-2 shrink-0">
-              <button
-                onClick={create}
-                disabled={busy}
-                className="px-3 py-2 rounded text-xs font-bold bg-[#3ecf8e] text-black hover:bg-[#2fb37a] disabled:opacity-50 flex items-center gap-1"
-              >
-                {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : status.source === 'app_settings' ? <RefreshCw className="w-3 h-3" /> : <KeyRound className="w-3 h-3" />}
-                {status.source === 'app_settings' ? 'Make new key' : 'Make key'}
-              </button>
-              {status.source === 'app_settings' && (
-                <button
-                  onClick={revoke}
-                  disabled={busy}
-                  className="px-3 py-2 rounded text-xs font-bold bg-[#1c1c1c] border border-[#2e2e2e] text-gray-400 hover:text-red-400 hover:border-red-500/40 disabled:opacity-50 flex items-center gap-1"
-                >
-                  <Trash2 className="w-3 h-3" /> Remove
-                </button>
-              )}
-            </div>
+          <div className="border border-[#2e2e2e] rounded-lg divide-y divide-[#2e2e2e]">
+            {keys.length === 0 && (
+              <div className="px-3 py-3 text-[11px] text-gray-400">No keys yet. The agent API is off until you make one.</div>
+            )}
+            {keys.map(k => (
+              <div key={k.id} className="px-3 py-2.5 flex items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  {editing?.id === k.id ? (
+                    <input
+                      autoFocus
+                      value={editing.name}
+                      maxLength={60}
+                      onChange={e => setEditing({ id: k.id, name: e.target.value })}
+                      onKeyDown={e => { if (e.key === 'Enter') saveName(); if (e.key === 'Escape') setEditing(null); }}
+                      className="w-full max-w-xs bg-[#1c1c1c] border border-[#3ecf8e]/50 rounded px-2 py-1 text-xs text-white outline-none"
+                    />
+                  ) : (
+                    <div className="text-xs font-bold text-white truncate">{k.name}</div>
+                  )}
+                  <div className="text-[11px] text-gray-500 mt-0.5">
+                    <span className="font-mono text-gray-300">{k.hint}</span>
+                    {' · '}
+                    {k.source === 'env' ? 'set on the server, remove it there' : formatMade(k.created_at)}
+                  </div>
+                </div>
+                <div className="flex gap-1.5 shrink-0">
+                  {editing?.id === k.id ? (
+                    <>
+                      <button onClick={saveName} disabled={busy} className="px-2 py-1 rounded text-[11px] font-bold bg-[#3ecf8e] text-black hover:bg-[#2fb37a] disabled:opacity-50 flex items-center gap-1">
+                        <Save className="w-3 h-3" /> Save
+                      </button>
+                      <button onClick={() => setEditing(null)} className="px-2 py-1 rounded text-[11px] font-bold bg-[#0e0e0e] border border-[#2e2e2e] text-gray-400 hover:text-white">
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span title="The key itself isn't stored, so the guide has a spot to paste it in">
+                        <CopyButton label={`guide-${k.id}`} text={fillGuide(guideTemplate, baseUrl, KEY_PLACEHOLDER)}>Copy setup guide</CopyButton>
+                      </span>
+                      {k.source === 'app_settings' && (
+                        <>
+                          <button
+                            onClick={() => setEditing({ id: k.id, name: k.name })}
+                            disabled={busy}
+                            className="px-2 py-1 rounded text-[11px] font-bold bg-[#0e0e0e] border border-[#2e2e2e] text-gray-300 hover:text-white disabled:opacity-50 flex items-center gap-1"
+                          >
+                            <Pencil className="w-3 h-3" /> Rename
+                          </button>
+                          <button
+                            onClick={() => remove(k)}
+                            disabled={busy}
+                            className="px-2 py-1 rounded text-[11px] font-bold bg-[#0e0e0e] border border-[#2e2e2e] text-gray-400 hover:text-red-400 hover:border-red-500/40 disabled:opacity-50 flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" /> Remove
+                          </button>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            ))}
           </div>
         )}
 
+        <div className="flex items-center gap-2">
+          <input
+            value={nameInput}
+            maxLength={60}
+            onChange={e => setNameInput(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Enter' && !busy) create(); }}
+            placeholder="Name for a new key, e.g. Claude desktop"
+            className="flex-1 bg-[#1c1c1c] border border-[#2e2e2e] rounded px-3 py-2 text-xs text-white placeholder-gray-600 outline-none focus:border-[#3ecf8e]/50"
+          />
+          <button
+            onClick={create}
+            disabled={busy || !nameInput.trim()}
+            className="px-3 py-2 rounded text-xs font-bold bg-[#3ecf8e] text-black hover:bg-[#2fb37a] disabled:opacity-50 flex items-center gap-1 shrink-0"
+          >
+            {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plus className="w-3 h-3" />}
+            Make key
+          </button>
+        </div>
+
         <p className="text-[10px] text-gray-600">
-          The bot sends the key as <code className="bg-[#1c1c1c] px-1 rounded">Authorization: Bearer &lt;key&gt;</code>. GET <code className="bg-[#1c1c1c] px-1 rounded">/api/v1</code> lists the endpoints.
+          The bot sends its key as <code className="bg-[#1c1c1c] px-1 rounded">Authorization: Bearer &lt;key&gt;</code>. GET <code className="bg-[#1c1c1c] px-1 rounded">/api/v1</code> lists the endpoints.
         </p>
       </div>
     </div>
