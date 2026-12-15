@@ -1,7 +1,7 @@
 
 /**
  * Quantum Enrichment Service (OpenAI Edition)
- * Uses the specific v1/responses endpoint and prompt ID architecture.
+ * Calls the v1/responses endpoint with the classification prompt inline.
  */
 
 // Server only (JobProcessor); never read from browser code.
@@ -17,7 +17,31 @@ const OUTPUT_COST_PER_1M = 3.20;
 // 60s hard timeout on OpenAI fetch. Without it, a degraded OpenAI can hang
 // sockets indefinitely and freeze the entire JobProcessor pollLoop.
 const OPENAI_TIMEOUT_MS = 60000;
-const getPromptId = () => getEnv('OPENAI_PROMPT_ID');
+
+// The classification prompt, sent inline with every request.
+// It used to live on the OpenAI dashboard as saved prompt
+// pmpt_698605f8… version 2 (project "QS Contact Enrichment"). OpenAI
+// retired saved prompts on 2026-12-10, and every call that referenced one
+// came back "400 saved_prompts_deprecated". The text below is copied from
+// that version as the request logs show it. The only change: the doubled
+// quotes ""like this"" in the example are written as normal JSON quotes.
+const CLASSIFY_MODEL = "gpt-4.1-mini";
+const CLASSIFY_MAX_OUTPUT_TOKENS = 2048;
+const CLASSIFY_INSTRUCTIONS = `You are a cost-efficient classification engine. Your task is to identify a company’s most granular industry classification using the minimum amount of information required. Analyze ONLY the provided HTML text. Do NOT browse, crawl, or scrape external sources. Return ONLY a raw JSON object with the following keys: classification, confidence (0–10), reasoning, input_token_usage, output_token_usage.
+
+INSTRUCTIONS: Industry Classification must be specific and granular (e.g. “B2B SaaS for HR”, not “Software” or “Technology”). Reasoning must be one or two concise sentences explaining why the classification was chosen based on the HTML. Confidence score rules: 10 = website explicitly states the industry, 7–9 = strong inference from products or services, 0–6 = vague or insufficient information.
+
+Error Handling: If the HTML indicates the site is inaccessible, broken, empty, or invalid, set classification to "Site Error", confidence to 0, and briefly explain the issue in reasoning.
+
+OUTPUT RULES: Return ONLY a raw JSON object. Do NOT use markdown, code blocks, backticks, or any extra text. Output must start with { and end with }.
+Respond with a valid JSON object only. For all numeric fields (confidence, usage, etc.), use digits (0-9) — never spell numbers as English words.
+
+Example output:
+
+{ "classification": "B2B SaaS for HR", "confidence": 10, "reasoning": "The homepage explicitly states the platform provides HR management software for businesses.", "input_token_usage": 0, "output_token_usage": 0 }
+`;
+const classifyUserMessage = (html: string) =>
+  `Classify this company from this HTML only:\n${html}`;
 
 console.log('🔍 OpenAI Config Check (Module Load):', {
   key: getOpenAIKey() ? 'PRESENT' : 'MISSING'
@@ -60,14 +84,11 @@ export async function enrichSingle(item: BatchItem): Promise<any> {
   const timeoutId = setTimeout(() => controller.abort(), OPENAI_TIMEOUT_MS);
   try {
     const payload = {
-      model: "gpt-4.1-mini",
-      prompt: {
-        id: getPromptId(),
-        version: "2",
-        variables: {
-          html: html_snippet
-        }
-      }
+      model: CLASSIFY_MODEL,
+      instructions: CLASSIFY_INSTRUCTIONS,
+      input: [{ role: "user", content: classifyUserMessage(html_snippet) }],
+      text: { format: { type: "text" } },
+      max_output_tokens: CLASSIFY_MAX_OUTPUT_TOKENS,
     };
 
     const response = await fetch("https://api.openai.com/v1/responses", {
