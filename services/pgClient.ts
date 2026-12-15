@@ -83,6 +83,10 @@ const RETRYABLE = new Set([
 // under 57014, distinguishable only by message text.
 function isRetryable(err: any): boolean {
     if (RETRYABLE.has(err?.code)) return true;
+    // pg's Pool throws this (no SQLSTATE) when every pooled connection stayed
+    // busy for connectionTimeoutMillis. Nothing reached Postgres, so another
+    // attempt after the backoff is always safe.
+    if (/timeout exceeded when trying to connect/i.test(String(err?.message || ''))) return true;
     return err?.code === '57014' && /lock timeout/i.test(String(err?.message || ''));
 }
 

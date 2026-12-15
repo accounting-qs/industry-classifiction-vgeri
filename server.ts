@@ -574,6 +574,20 @@ const DIRECT_ENQUEUE_OPTS = {
     ownerKey: 'enrich-enqueue',
 };
 
+// One list fill at a time, process-wide. Each fill holds a connection from
+// the shared pg pool (max 6, also used by bucketing and CSV COPY) for every
+// statement. On 2026-12-15 ~10 Enrich clicks within 30 s started ~10 fills
+// at once; the last three waited past the pool's 10 s connect timeout and
+// failed with "timeout exceeded when trying to connect". The worker drains
+// lists FIFO anyway, so filling them one after another costs nothing: a
+// waiting list shows "Resolving contacts…" until its turn.
+let directEnqueueChain: Promise<unknown> = Promise.resolve();
+function runDirectEnqueueSerially<T>(fn: () => Promise<T>): Promise<T> {
+    const run = directEnqueueChain.then(fn, fn);
+    directEnqueueChain = run.catch(() => undefined);
+    return run;
+}
+
 async function enqueueListDirect(listName: string, mode: DirectEnqueueMode, joiningExisting: boolean): Promise<void> {
     const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
 
@@ -763,7 +777,7 @@ async function backgroundEnqueue(
             addServerLog(`⚠️ DATABASE_URL is not set — queueing "${jobLeadListName}" through PostgREST instead (slow and fragile at volume).`, 'Pipeline', 'warn');
         } else {
             try {
-                await enqueueListDirect(jobLeadListName, directMode, joiningExisting);
+                await runDirectEnqueueSerially(() => enqueueListDirect(jobLeadListName, directMode, joiningExisting));
             } catch (err: any) {
                 console.error('Direct enqueue error:', err);
                 addServerLog(`❌ Fatal enqueue error: ${err.message}`, 'Pipeline', 'error');
