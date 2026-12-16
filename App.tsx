@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
-import { AppTab, Contact, Enrichment, BatchStats, MergedContact, FilterCondition, FilterOperator, BucketingRun, BucketProposal, BucketCount, BucketAssignmentCount, LibraryBucket } from './types';
+import { AppTab, Contact, Enrichment, BatchStats, OpenAIHalt, MergedContact, FilterCondition, FilterOperator, BucketingRun, BucketProposal, BucketCount, BucketAssignmentCount, LibraryBucket } from './types';
 import { BucketingTab } from './BucketingTab';
 import { ConnectorsTab } from './ConnectorsTab';
 
@@ -182,6 +182,7 @@ export default function App() {
   });
 
   const [stats, setStats] = useState<BatchStats>({ total: 0, completed: 0, failed: 0, isProcessing: false });
+  const [openaiHalt, setOpenaiHalt] = useState<OpenAIHalt | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [activeLogFilter, setActiveLogFilter] = useState('live');
   const [isLiveTail, setIsLiveTail] = useState(true);
@@ -445,6 +446,27 @@ export default function App() {
     const tick = setInterval(() => { refreshLists(); }, 5_000);
     return () => clearInterval(tick);
   }, [pollListStats, refreshLists]);
+
+  // OpenAI auto-pause banner: polled on every page (the endpoint is an
+  // in-memory read), faster while a pause is showing.
+  const fetchOpenaiHalt = useCallback(async () => {
+    try {
+      const res = await fetch('/api/worker/openai-halt');
+      if (res.ok) setOpenaiHalt((await res.json()).halt ?? null);
+    } catch { /* next tick retries */ }
+  }, []);
+  useEffect(() => {
+    fetchOpenaiHalt();
+    const t = setInterval(fetchOpenaiHalt, openaiHalt ? 5_000 : 20_000);
+    return () => clearInterval(t);
+  }, [fetchOpenaiHalt, !!openaiHalt]);
+
+  const retryOpenaiNow = async () => {
+    try {
+      const res = await fetch('/api/worker/openai-halt/retry', { method: 'POST' });
+      if (res.ok) setOpenaiHalt((await res.json()).halt ?? null);
+    } catch { /* banner keeps showing; user can click again */ }
+  };
 
   // Poll server for status — only when on the Pipeline tab or actively processing
   useEffect(() => {
@@ -933,6 +955,7 @@ export default function App() {
             <ThemeToggle theme={theme} onChange={setTheme} />
           </div>
         </header>
+        {openaiHalt && <OpenAIHaltBanner halt={openaiHalt} onRetryNow={retryOpenaiNow} />}
 
         <div className="flex-1 overflow-hidden flex flex-col">
           {(() => {
@@ -1080,6 +1103,54 @@ export default function App() {
           onClearDeleteJob={clearDeleteJob}
           onGoToImport={() => { setShowListModal(false); setActiveTab(AppTab.IMPORT); }}
         />
+      )}
+    </div>
+  );
+}
+
+// Shown on every page while the worker is auto-paused because OpenAI is
+// rejecting all requests (see JobProcessor.haltForOpenAI).
+function OpenAIHaltBanner({ halt, onRetryNow }: { halt: OpenAIHalt; onRetryNow: () => void }) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setTick(n => n + 1), 15_000);
+    return () => clearInterval(t);
+  }, []);
+
+  // The stored message is the raw API error; show OpenAI's own sentence.
+  const reason = halt.message.match(/"message":\s*"((?:[^"\\]|\\.)*)"/)?.[1] || halt.message;
+  const title = halt.kind === 'quota'
+    ? 'Enrichment paused: the OpenAI account is out of credits'
+    : 'Enrichment paused: OpenAI is rejecting every request';
+
+  let when: string;
+  if (halt.state === 'retrying' || !halt.resumeAt) {
+    when = 'Trying OpenAI again now…';
+  } else {
+    const at = new Date(halt.resumeAt);
+    const mins = Math.max(0, Math.ceil((at.getTime() - Date.now()) / 60_000));
+    const clock = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    when = `Trying again automatically at ${clock} (${mins <= 1 ? 'in about a minute' : `in ${mins} min`}).`;
+  }
+
+  return (
+    <div className="openai-halt-banner px-4 py-2.5 bg-amber-500/10 border-b border-amber-500/30 text-amber-300 text-[12px] flex items-start gap-2 shrink-0" role="alert">
+      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+      <div className="flex-1 min-w-0">
+        <p className="font-semibold">{title}</p>
+        <p className="openai-halt-detail text-amber-300/80 mt-0.5 break-words">
+          {halt.kind === 'quota' ? 'Add credits or raise the limit at platform.openai.com. ' : `OpenAI says: “${reason}” `}
+          No contacts are being marked failed; queued contacts stay in the queue. {when}
+          {halt.attempt > 1 && ` This is try ${halt.attempt}.`}
+        </p>
+      </div>
+      {halt.state === 'paused' && (
+        <button
+          onClick={onRetryNow}
+          className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 transition-colors"
+        >
+          <RefreshCw className="w-3 h-3" /> Try now
+        </button>
       )}
     </div>
   );

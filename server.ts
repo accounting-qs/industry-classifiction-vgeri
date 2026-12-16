@@ -1130,6 +1130,22 @@ async function resolveFilteredContactIds(filters: any, searchQuery?: string): Pr
     return allIds;
 }
 
+// OpenAI auto-pause state for the page's warning banner. In-memory and
+// cheap, so every page polls it — unlike /api/status, which only the
+// Pipeline tab polls.
+app.get('/api/worker/openai-halt', (_req, res) => {
+    res.json({ halt: JobProcessor.getOpenAIHalt() });
+});
+
+// "Try now" on the banner: skip the rest of the auto-resume wait.
+// (/api/resume can't do this: it refuses while jobStats.isProcessing,
+// which stays true during the pause because items are still queued.)
+app.post('/api/worker/openai-halt/retry', (_req, res) => {
+    const started = JobProcessor.retryOpenAINow();
+    if (started) addServerLog('▶️ OpenAI pause: trying again now (requested from the page).', 'Pipeline', 'phase');
+    res.json({ started, halt: JobProcessor.getOpenAIHalt() });
+});
+
 app.post('/api/stop', async (req, res) => {
     addServerLog(`⚠️ Stop command received. Halting background pipeline...`, 'Pipeline', 'warn');
     JobProcessor.stop();

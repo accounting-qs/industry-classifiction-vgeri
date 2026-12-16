@@ -27,6 +27,18 @@ const OPENAI_TIMEOUT_MS = 60000;
 // quotes ""like this"" in the example are written as normal JSON quotes.
 const CLASSIFY_MODEL = "gpt-4.1-mini";
 const CLASSIFY_MAX_OUTPUT_TOKENS = 2048;
+
+// OpenAI 400 error codes that mean the request itself is wrong, so every
+// contact would fail the same way. Any other repeated 4xx is caught by the
+// job processor's consecutive-failure breaker instead.
+const OPENAI_CONFIG_ERROR_CODES = new Set([
+  'saved_prompts_deprecated',
+  'model_not_found',
+  'invalid_api_key',
+  'unsupported_parameter',
+  'unknown_parameter',
+  'unsupported_value',
+]);
 const CLASSIFY_INSTRUCTIONS = `You are a cost-efficient classification engine. Your task is to identify a company’s most granular industry classification using the minimum amount of information required. Analyze ONLY the provided HTML text. Do NOT browse, crawl, or scrape external sources. Return ONLY a raw JSON object with the following keys: classification, confidence (0–10), reasoning, input_token_usage, output_token_usage.
 
 INSTRUCTIONS: Industry Classification must be specific and granular (e.g. “B2B SaaS for HR”, not “Software” or “Technology”). Reasoning must be one or two concise sentences explaining why the classification was chosen based on the HTML. Confidence score rules: 10 = website explicitly states the industry, 7–9 = strong inference from products or services, 0–6 = vague or insufficient information.
@@ -166,9 +178,18 @@ export async function enrichSingle(item: BatchItem): Promise<any> {
     // whole run hits a dead OpenAI account).
     const isQuota = httpStatus === 429 &&
         /insufficient_quota|exceeded your current quota|check your plan and billing/i.test(err?.message || '');
-    let errorCategory: 'openai_quota' | 'openai_rate_limit' | 'openai_5xx' | 'openai_4xx' | 'openai_timeout' | 'parse_error' | 'unknown';
+    // A request OpenAI rejects for a reason that applies to EVERY request
+    // (bad key, retired feature, unknown model or parameter) is a config
+    // problem, not a bad contact. Dec 2026: OpenAI retired saved prompts and
+    // 35k contacts failed with the same 400 before anyone noticed. The job
+    // processor pauses on this category instead of failing the queue.
+    const errorCode = (err?.message || '').match(/"code":\s*"([^"]+)"/)?.[1];
+    const isConfig = httpStatus === 401 || httpStatus === 403 || httpStatus === 404 ||
+        (httpStatus === 400 && !!errorCode && OPENAI_CONFIG_ERROR_CODES.has(errorCode));
+    let errorCategory: 'openai_quota' | 'openai_config' | 'openai_rate_limit' | 'openai_5xx' | 'openai_4xx' | 'openai_timeout' | 'parse_error' | 'unknown';
     if (isAbort) errorCategory = 'openai_timeout';
     else if (isQuota) errorCategory = 'openai_quota';
+    else if (isConfig) errorCategory = 'openai_config';
     // A 429 that is NOT a dead account is OpenAI asking us to slow down.
     // The worker retries it with the transient backoff (30 s floor) rather
     // than burning the three fast retries and failing the contact — which

@@ -150,3 +150,10 @@ body {
 :root[data-theme="light"] .placeholder-gray-700::-webkit-input-placeholder {
   color: var(--placeholder) !important;
 }
+
+/* OpenAI auto-pause banner (App.tsx OpenAIHaltBanner). Light amber text
+ * washes out on the light background, so the banner gets darker amber here. */
+:root[data-theme="light"] .openai-halt-banner { color: #92400e !important; background-color: #fef3c7 !important; border-color: #fcd34d !important; }
+:root[data-theme="light"] .openai-halt-banner .openai-halt-detail { color: #78350f !important; }
+:root[data-theme="light"] .openai-halt-banner button { color: #78350f !important; background-color: #fde68a !important; border-color: #f59e0b !important; }
+:root[data-theme="light"] .openai-halt-banner button:hover { background-color: #fcd34d !important; }

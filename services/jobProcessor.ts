@@ -35,6 +35,27 @@ const MAX_RETRIES_SCRAPE = parseInt(process.env.MAX_RETRIES_SCRAPE || '1', 10);
 const POLL_INTERVAL_MS = parseInt(process.env.POLL_INTERVAL_MS || '2000', 10);
 const STALE_PROCESSING_MINUTES = 5; // Issue #7: Auto-reset items stuck processing longer than this
 
+// OpenAI auto-pause. After a pause the worker tries again on its own after
+// OPENAI_AUTO_RESUME_MIN (doubling on each failed try, capped at
+// OPENAI_AUTO_RESUME_MAX_MIN). A 400 with an unrecognised code pauses once
+// OPENAI_4XX_BREAKER of them arrive in a row with no success in between —
+// real per-contact 400s are rare and never come in an unbroken run.
+const OPENAI_AUTO_RESUME_MS = parseFloat(process.env.OPENAI_AUTO_RESUME_MIN || '10') * 60_000;
+const OPENAI_AUTO_RESUME_MAX_MS = parseFloat(process.env.OPENAI_AUTO_RESUME_MAX_MIN || '60') * 60_000;
+const OPENAI_4XX_BREAKER = parseInt(process.env.OPENAI_4XX_BREAKER || '25', 10);
+
+export interface OpenAIHalt {
+    kind: 'quota' | 'config';
+    state: 'paused' | 'retrying';
+    // One-line reason for the page, e.g. the OpenAI error message.
+    message: string;
+    pausedAt: string;
+    // When the worker will try again; null while it is trying.
+    resumeAt: string | null;
+    // Failed tries in a row so far (1 = first pause).
+    attempt: number;
+}
+
 // PostgREST `in.(...)` filters travel in the URL. A 200-id list (~7.5 KB) has
 // run for months; a 400-id list (~15 KB) was refused on Render on
 // 2026-09-29 — every `contacts` GET failed with `TypeError: fetch failed`
@@ -168,10 +189,18 @@ function withDeadline<T>(p: Promise<T>, ms: number, describe: () => string): Pro
 export class JobProcessor {
     private static isRunning = false;
     private static shouldStop = false;
-    // Set once when a contact fails with OpenAI `insufficient_quota` so we
-    // auto-pause instead of thrashing retries through every remaining item.
-    // Cleared on start() (the operator restored billing and hit Resume).
-    private static quotaHalted = false;
+    // Set when OpenAI rejects requests for an account-wide reason (out of
+    // credits, retired feature, bad key/model). The worker pauses instead of
+    // failing every remaining item, then tries again on its own after a
+    // backoff. 'paused' = loop stopped, waiting for the timer; 'retrying' =
+    // the timer fired and the loop is probing — the first AI success clears it.
+    private static openaiHalt: OpenAIHalt | null = null;
+    private static autoResumeTimer: NodeJS.Timeout | null = null;
+    // How many auto-pauses in a row without an AI success; drives backoff.
+    private static haltStreak = 0;
+    // Plain 4xx responses in a row with no AI success in between. An unknown
+    // account-wide 400 shows up as an unbroken run of these.
+    private static consecutiveAi4xx = 0;
     // Fix #1: Batched log buffer — avoids fire-and-forget promises per log call
     private static pendingLogs: { timestamp: string; instance_id: string; module: string; message: string; level: string }[] = [];
     private static heartbeatTimer: NodeJS.Timeout | null = null;
@@ -334,11 +363,20 @@ export class JobProcessor {
     /**
      * Starts the infinite background polling loop.
      */
-    public static async start() {
+    public static async start(opts?: { auto?: boolean }) {
         if (this.isRunning) return;
         this.isRunning = true;
         this.shouldStop = false;
-        this.quotaHalted = false;
+        this.consecutiveAi4xx = 0;
+        if (opts?.auto) {
+            if (this.openaiHalt) this.openaiHalt = { ...this.openaiHalt, state: 'retrying', resumeAt: null };
+        } else {
+            // Someone clicked Enrich / Continue / Resume: drop any pending
+            // auto-resume and start the backoff over.
+            this.clearAutoResume();
+            if (this.openaiHalt) this.openaiHalt = { ...this.openaiHalt, state: 'retrying', resumeAt: null };
+            this.haltStreak = 0;
+        }
         // Fresh run → fresh per-list tallies. Baseline is queried lazily
         // the first time we see items from each list.
         this.listProgress.clear();
@@ -399,6 +437,9 @@ export class JobProcessor {
 
         this.isRunning = false;
         this.stopHeartbeat();
+        // Stopped without re-pausing (e.g. the queue drained before any AI
+        // call): nothing is wrong any more, so drop the stale banner.
+        if (this.openaiHalt?.state === 'retrying') this.openaiHalt = null;
         this.log('🛑 JobProcessor fully stopped.', 'phase');
     }
 
@@ -408,19 +449,90 @@ export class JobProcessor {
     public static stop() {
         this.log('🛑 Stop signal received. JobProcessor will halt after current chunk.', 'warn');
         this.shouldStop = true;
+        // A deliberate stop (Stop / Reset / shutdown) wins over an OpenAI
+        // auto-resume: don't restart a pipeline someone just stopped.
+        this.clearAutoResume();
+        this.openaiHalt = null;
+        this.haltStreak = 0;
+    }
+
+    /** Current OpenAI pause, for the page's warning banner. */
+    public static getOpenAIHalt(): OpenAIHalt | null {
+        return this.openaiHalt;
+    }
+
+    private static clearAutoResume() {
+        if (this.autoResumeTimer) {
+            clearTimeout(this.autoResumeTimer);
+            this.autoResumeTimer = null;
+        }
+    }
+
+    private static noteAiSuccess() {
+        this.consecutiveAi4xx = 0;
+        if (!this.openaiHalt && !this.haltStreak) return;
+        const wasPaused = this.openaiHalt?.state === 'paused';
+        if (this.openaiHalt) this.log('✅ OpenAI is accepting requests again — pause cleared.', 'phase');
+        this.openaiHalt = null;
+        this.haltStreak = 0;
+        if (wasPaused) {
+            // A call still in flight when the pause began came back fine, so
+            // the pause was wrong. Undo it rather than leave the pipeline
+            // stopped with no banner and no timer.
+            this.clearAutoResume();
+            if (this.isRunning) this.shouldStop = false;
+            else this.start({ auto: true });
+        }
     }
 
     /**
-     * Called when a contact fails with OpenAI `insufficient_quota`. Halts the
-     * loop once (guarded) so a dead billing account doesn't burn retries
-     * through the whole queue. Remaining items stay 'pending', so once the
-     * operator restores credits a Resume/Continue picks up where it left off.
+     * Called when OpenAI rejects requests for an account-wide reason (out of
+     * credits, retired feature, bad key or model). Stops the loop once
+     * (guarded) so the queue isn't failed item by item, and schedules an
+     * automatic retry with backoff. The items that hit the error are put back
+     * in the queue without using a retry (see createRequeue), so a retry that
+     * succeeds picks up exactly where the pause left off.
      */
-    public static haltForQuota() {
-        if (this.quotaHalted) return;
-        this.quotaHalted = true;
-        this.log('🚫 OpenAI quota exhausted (insufficient_quota) — auto-pausing the pipeline to stop burning retries. Add credits / raise the limit at platform.openai.com, then Resume.', 'error');
-        this.stop();
+    public static haltForOpenAI(kind: OpenAIHalt['kind'], detail: string) {
+        if (this.openaiHalt?.state === 'paused') return;
+        this.haltStreak++;
+        const delay = Math.min(OPENAI_AUTO_RESUME_MAX_MS, OPENAI_AUTO_RESUME_MS * Math.pow(2, this.haltStreak - 1));
+        const resumeAt = new Date(Date.now() + delay);
+        this.openaiHalt = {
+            kind,
+            state: 'paused',
+            message: detail.slice(0, 300),
+            pausedAt: new Date().toISOString(),
+            resumeAt: resumeAt.toISOString(),
+            attempt: this.haltStreak,
+        };
+        const what = kind === 'quota'
+            ? 'OpenAI quota exhausted (insufficient_quota). Add credits or raise the limit at platform.openai.com.'
+            : `OpenAI is rejecting every request: ${detail.slice(0, 200)}`;
+        this.log(`🚫 ${what} Auto-paused the pipeline; queued items are kept. Trying again automatically at ${resumeAt.toISOString().slice(11, 16)} UTC (try ${this.haltStreak}).`, 'error');
+        this.shouldStop = true;
+        this.clearAutoResume();
+        this.autoResumeTimer = setTimeout(() => this.autoResume(), delay);
+    }
+
+    /** Skip the rest of the auto-resume wait. False if not paused. */
+    public static retryOpenAINow(): boolean {
+        if (this.openaiHalt?.state !== 'paused') return false;
+        this.clearAutoResume();
+        this.autoResume();
+        return true;
+    }
+
+    private static autoResume() {
+        this.autoResumeTimer = null;
+        if (!this.openaiHalt) return;
+        if (this.isRunning) {
+            // The loop is still finishing its last chunk; check again shortly.
+            this.autoResumeTimer = setTimeout(() => this.autoResume(), 30_000);
+            return;
+        }
+        this.log(`▶️ Trying OpenAI again after the auto-pause (try ${this.haltStreak + 1})…`, 'phase');
+        this.start({ auto: true });
     }
 
     /**
@@ -1081,26 +1193,37 @@ export class JobProcessor {
                 }));
 
                 if (aiOutput.status === 'completed' && aiOutput.classification !== 'ERROR') { // Success
+                    this.noteAiSuccess();
                     // Cache it locally so subsequent duplicates in SAME chunk can skip AI
                     domainCache[domain] = aiOutput;
                     // proxyUsed is 'Cache' when digest came from digestCache; otherwise it's the winning proxy name.
                     const source = proxyUsed === 'Cache' ? 'digest_cache' : proxyUsed;
                     return this.createResult(jobItem, true, 'completed', aiOutput.reasoning, aiOutput, digest, aiOutput.cost, source);
-                } else if (aiOutput.error_category === 'openai_quota') {
-                    // Dead OpenAI account — not retryable. Fail this item and
-                    // halt the loop so the queue stops churning. The operator
-                    // fixes billing, then Continue/Resume drains the rest.
-                    this.haltForQuota();
-                    return this.createResult(jobItem, false, 'failed', 'OpenAI quota exhausted (insufficient_quota) — enrichment auto-paused; fix billing then Resume.', undefined, undefined, 0, 'error:quota');
-                } else {
-                    // Treat OpenAI 5xx / timeout as transient — don't burn a retry slot as fast.
-                    const isTransient = aiOutput.error_category === 'openai_5xx' || aiOutput.error_category === 'openai_timeout' || aiOutput.error_category === 'openai_rate_limit';
-                    const cap = isTransient ? MAX_RETRIES_TRANSIENT : MAX_RETRIES;
-                    if (jobItem.attempt_count < cap) {
-                        return this.createRetry(jobItem, `AI error: ${aiOutput.reasoning}`, { transient: isTransient });
-                    }
-                    return this.createResult(jobItem, false, 'failed', `AI terminal error: ${aiOutput.reasoning}`, undefined, undefined, 0, 'error:ai');
                 }
+                // Account-wide OpenAI rejection: pause and put the item back
+                // without using a retry, so nothing is failed while it lasts.
+                // Plain 4xx count toward the breaker; once it trips they are
+                // treated the same way. While paused, or while trying again
+                // after a pause, one 4xx is enough: the outage is already
+                // known, and waiting for the breaker would use up retries.
+                // (Any success in the same run undoes the pause — see
+                // noteAiSuccess — so one bad contact can't keep it paused.)
+                if (aiOutput.error_category === 'openai_4xx') this.consecutiveAi4xx++;
+                const breakerTripped = aiOutput.error_category === 'openai_4xx' &&
+                    (this.consecutiveAi4xx >= OPENAI_4XX_BREAKER || this.openaiHalt !== null);
+                const accountWide = aiOutput.error_category === 'openai_quota' || aiOutput.error_category === 'openai_config' || breakerTripped;
+                if (accountWide) {
+                    const kind = aiOutput.error_category === 'openai_quota' ? 'quota' : 'config';
+                    this.haltForOpenAI(kind, String(aiOutput.reasoning || 'unknown OpenAI error'));
+                    return this.createRequeue(jobItem, `OpenAI paused: ${aiOutput.reasoning}`);
+                }
+                // Treat OpenAI 5xx / timeout as transient — don't burn a retry slot as fast.
+                const isTransient = aiOutput.error_category === 'openai_5xx' || aiOutput.error_category === 'openai_timeout' || aiOutput.error_category === 'openai_rate_limit';
+                const cap = isTransient ? MAX_RETRIES_TRANSIENT : MAX_RETRIES;
+                if (jobItem.attempt_count < cap) {
+                    return this.createRetry(jobItem, `AI error: ${aiOutput.reasoning}`, { transient: isTransient });
+                }
+                return this.createResult(jobItem, false, 'failed', `AI terminal error: ${aiOutput.reasoning}`, undefined, undefined, 0, 'error:ai');
             } catch (aiErr: any) {
                 // Uncaught throw from enrichSingle — treat as transient unless we can prove otherwise.
                 const isTransient = /timeout|aborted|ECONNRESET|ENOTFOUND|EAI_AGAIN|fetch failed/i.test(aiErr?.message || '');
@@ -1314,6 +1437,31 @@ export class JobProcessor {
                 finished_at: new Date().toISOString(),
             },
             enrichmentUpdate: enr,
+            contactUpdate: null
+        };
+    }
+
+    /**
+     * Put an item back in the queue without using one of its retries: the
+     * failure was OpenAI's account-wide problem, not this contact's. It is
+     * due immediately; the paused loop won't claim it until it resumes.
+     */
+    private static createRequeue(jobItem: any, errorMsg: string) {
+        return {
+            jobId: jobItem.job_id,
+            newStatus: 'retrying',
+            jobItemUpdate: {
+                id: jobItem.id,
+                job_id: jobItem.job_id,
+                contact_id: jobItem.contact_id,
+                status: 'retrying',
+                attempt_count: jobItem.attempt_count || 0,
+                next_retry_at: new Date().toISOString(),
+                error_message: errorMsg.slice(0, 1000),
+                finished_at: null,
+                locked_at: null
+            },
+            enrichmentUpdate: null,
             contactUpdate: null
         };
     }

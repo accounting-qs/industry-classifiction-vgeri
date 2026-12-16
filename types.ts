@@ -211,6 +211,17 @@ export interface BatchStats {
   inQueue?: number;
 }
 
+// Mirrors OpenAIHalt in services/jobProcessor.ts (served by
+// GET /api/worker/openai-halt).
+export interface OpenAIHalt {
+  kind: 'quota' | 'config';
+  state: 'paused' | 'retrying';
+  message: string;
+  pausedAt: string;
+  resumeAt: string | null;
+  attempt: number;
+}
+
 export type FilterOperator = 'equals' | 'contains' | 'starts_with' | 'greater_than' | 'less_than' | 'in' | 'not_in';
 
 export interface FilterCondition {
